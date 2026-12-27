@@ -28,11 +28,116 @@ jobs:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
+      - name: Prepare portfolio artifact
+        run: |
+          rm -rf _site
+          mkdir -p _site
+          cp index.html _site/index.html
+          cp -R root _site/root
+          cp .nojekyll _site/.nojekyll
+
+          test -s _site/index.html
+          test -f _site/index.html
+          test -f _site/root/css-js/style.css
+          test -f _site/root/css-js/page.js
+          test -d _site/root/media
+          python - <<'PY'
+          from pathlib import Path
+
+          html = Path("_site/index.html").read_text(encoding="utf-8")
+          if html.count('class="project-description"') != 5:
+              raise SystemExit("Expected all five project descriptions in _site/index.html")
+          PY
+
       - name: Upload static site
         uses: actions/upload-pages-artifact@v3
         with:
-          path: .
+          path: _site
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Verify published portfolio
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          python - <<'PY'
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from html.parser import HTMLParser
+
+          page_url = os.environ["PAGE_URL"]
+          expected_titles = [
+              "Adotados &amp; Amados",
+              "Calculadora Binária",
+              "Meu Amigo Totoro",
+              "Red Velvet",
+              "Escape Formula",
+          ]
+
+          class LocalAssets(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.urls = []
+
+              def handle_starttag(self, tag, attrs):
+                  attributes = dict(attrs)
+                  if tag == "img" and attributes.get("src"):
+                      self.urls.append(attributes["src"])
+                  elif tag == "script" and attributes.get("src"):
+                      self.urls.append(attributes["src"])
+                  elif tag == "link" and "stylesheet" in attributes.get("rel", "").split():
+                      if attributes.get("href"):
+                          self.urls.append(attributes["href"])
+
+          last_error = "The public page did not return the portfolio HTML"
+          for attempt in range(1, 19):
+              try:
+                  with urllib.request.urlopen(page_url, timeout=20) as response:
+                      html = response.read().decode("utf-8")
+
+                  missing_titles = [title for title in expected_titles if title not in html]
+                  description_count = html.count('class="project-description"')
+                  if missing_titles or description_count != 5:
+                      last_error = (
+                          f"Expected five descriptions and all project titles; "
+                          f"found {description_count} descriptions, missing titles: {missing_titles}"
+                      )
+                  else:
+                      assets = LocalAssets()
+                      assets.feed(html)
+                      base_host = urllib.parse.urlsplit(page_url).netloc
+                      missing_assets = []
+                      checked_assets = 0
+                      for asset in assets.urls:
+                          asset_url = urllib.parse.urljoin(page_url, asset)
+                          if urllib.parse.urlsplit(asset_url).netloc != base_host:
+                              continue
+                          try:
+                              with urllib.request.urlopen(asset_url, timeout=20) as response:
+                                  if response.status != 200:
+                                      missing_assets.append(f"{asset}: HTTP {response.status}")
+                                  else:
+                                      checked_assets += 1
+                          except (urllib.error.URLError, TimeoutError) as error:
+                              missing_assets.append(f"{asset}: {error}")
+                      if not missing_assets:
+                          print(
+                              f"Verified {page_url}: all five descriptions and "
+                              f"{checked_assets} referenced local assets are served."
+                          )
+                          break
+                      last_error = f"Local assets failed to load: {missing_assets}"
+              except (urllib.error.URLError, TimeoutError) as error:
+                  last_error = f"Could not fetch {page_url}: {error}"
+
+              print(f"Attempt {attempt}/18: {last_error}")
+              if attempt < 18:
+                  time.sleep(10)
+          else:
+              raise SystemExit(f"Published site verification failed: {last_error}")
+          PY
